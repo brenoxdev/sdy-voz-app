@@ -1,6 +1,6 @@
 [package]
 name = "sdy-voz"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "SDY Voz para PC: tecla do radio em segundo plano e janela da voz"
 
