@@ -1,11 +1,13 @@
-//! SDY Voz para PC
+//! SDY Voz para PC (Windows)
+//!
+//! Janela propria e leve (WebView2 do Windows, o mesmo motor que ja vem no sistema),
+//! sem abrir navegador. A voz continua rodando com a janela minimizada.
 //!
 //! - Escuta a tecla do radio em qualquer janela (inclusive com o Minecraft na frente)
-//!   e avisa o site da voz por um WebSocket local (127.0.0.1:47823).
+//!   e avisa a pagina da voz por um WebSocket local (127.0.0.1:47823).
 //! - So o site oficial (https://sdy-voz.shardweb.app) pode conectar, e ele so recebe
 //!   a tecla escolhida para o radio. Nenhuma outra tecla sai do programa.
-//! - Registra o link sdyvoz:// para o site abrir o app direto.
-//! - Abre a voz numa janela de app (Edge em modo app, perfil separado).
+//! - Registra o link sdyvoz:// para o /voz do jogo abrir direto aqui.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::io::ErrorKind;
@@ -16,16 +18,27 @@ use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use tao::dpi::LogicalSize;
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::window::{Icon, WindowBuilder};
+use wry::{PermissionKind, PermissionResponse, WebContext, WebViewBuilder};
+
 const PORT: u16 = 47823;
 const SITE: &str = "https://sdy-voz.shardweb.app";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_BIND: u32 = 0x56; // V
+
+enum UserEvent {
+    Open(String),
+}
 
 struct Shared {
     bind: AtomicU32,
     capture: AtomicBool,
     down: AtomicBool,
     clients: Mutex<Vec<mpsc::Sender<String>>>,
+    proxy: Mutex<Option<EventLoopProxy<UserEvent>>>,
 }
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
@@ -35,11 +48,15 @@ fn shared() -> &'static Shared {
         capture: AtomicBool::new(false),
         down: AtomicBool::new(false),
         clients: Mutex::new(Vec::new()),
+        proxy: Mutex::new(None),
     })
 }
 
 fn data_dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
     let d = base.join("SDYVoz");
     let _ = std::fs::create_dir_all(&d);
     d
@@ -63,6 +80,7 @@ fn broadcast(msg: String) {
 }
 
 /// Chamado pelo hook para cada tecla/botao. Nunca bloqueia a tecla para o jogo.
+#[allow(dead_code)]
 fn on_input(vk: u32, down: bool) {
     let s = shared();
     if down && s.capture.swap(false, Ordering::SeqCst) {
@@ -84,7 +102,7 @@ fn on_input(vk: u32, down: bool) {
     }
 }
 
-// ---------------- servidor local para o site ----------------
+// ---------------- servidor local para a pagina ----------------
 
 fn serve(listener: TcpListener) {
     for stream in listener.incoming().flatten() {
@@ -133,6 +151,13 @@ fn handle_client(stream: TcpStream) {
     }
 }
 
+fn json_str(t: &str, key: &str) -> Option<String> {
+    let k = format!("\"{}\":\"", key);
+    let i = t.find(&k)? + k.len();
+    let end = t[i..].find('"')?;
+    Some(t[i..i + end].to_string())
+}
+
 fn on_site_msg(t: &str) {
     let s = shared();
     if t.contains("\"t\":\"capture\"") {
@@ -147,10 +172,35 @@ fn on_site_msg(t: &str) {
                 }
             }
         }
+    } else if t.contains("\"t\":\"open\"") {
+        // outra copia do app (aberta pelo link do jogo) pedindo pra trocar a pagina
+        if let Some(arg) = json_str(t, "arg") {
+            let url = url_from_arg(Some(&arg));
+            if let Ok(p) = s.proxy.lock() {
+                if let Some(p) = p.as_ref() {
+                    let _ = p.send_event(UserEvent::Open(url));
+                }
+            }
+        }
     }
 }
 
-// ---------------- abrir a janela da voz ----------------
+/// Ja tem um SDY Voz aberto: manda o link pra ele e sai.
+fn hand_off(arg: Option<&str>) {
+    let Ok(stream) = TcpStream::connect(("127.0.0.1", PORT)) else { return };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let req = tungstenite::client::IntoClientRequest::into_client_request(format!("ws://127.0.0.1:{}/", PORT));
+    let Ok(mut req) = req else { return };
+    if let Ok(v) = tungstenite::http::HeaderValue::from_str(SITE) {
+        req.headers_mut().insert("origin", v);
+    }
+    if let Ok((mut ws, _)) = tungstenite::client(req, stream) {
+        let a: String = arg.unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric() || ":/?=&".contains(*c)).take(120).collect();
+        let _ = ws.send(tungstenite::Message::Text(format!("{{\"t\":\"open\",\"arg\":\"{}\"}}", a)));
+        let _ = ws.close(None);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
 
 /// sdyvoz://join?t=TOKEN -> https://sdy-voz.shardweb.app/?t=TOKEN&app=1
 fn url_from_arg(arg: Option<&str>) -> String {
@@ -165,86 +215,8 @@ fn url_from_arg(arg: Option<&str>) -> String {
     format!("{}/?app=1", SITE)
 }
 
-#[cfg(windows)]
-fn find_browsers() -> Vec<PathBuf> {
-    use std::os::windows::process::CommandExt;
-    const NO_WINDOW: u32 = 0x0800_0000;
-    let mut out: Vec<PathBuf> = Vec::new();
-    let rels = ["Microsoft\\Edge\\Application\\msedge.exe", "Google\\Chrome\\Application\\chrome.exe", "BraveSoftware\\Brave-Browser\\Application\\brave.exe"];
-    for rel in rels {
-        for var in ["ProgramFiles(x86)", "ProgramFiles", "ProgramW6432", "LOCALAPPDATA"] {
-            if let Some(p) = std::env::var_os(var) {
-                let f = PathBuf::from(p).join(rel);
-                if f.exists() && !out.contains(&f) {
-                    out.push(f);
-                }
-            }
-        }
-    }
-    // caminho registrado no Windows (App Paths)
-    for exe in ["msedge.exe", "chrome.exe"] {
-        for root in ["HKLM", "HKCU"] {
-            let key = format!("{}\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{}", root, exe);
-            if let Ok(o) = std::process::Command::new("reg.exe").args(["query", &key, "/ve"]).creation_flags(NO_WINDOW).output() {
-                let txt = String::from_utf8_lossy(&o.stdout);
-                for line in txt.lines() {
-                    if let Some(i) = line.find("REG_SZ") {
-                        let v = line[i + 6..].trim().trim_matches('"');
-                        let f = PathBuf::from(v);
-                        if f.exists() && !out.contains(&f) {
-                            out.push(f);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    out
-}
+// ---------------- Windows: registro, links e avisos ----------------
 
-#[cfg(windows)]
-fn log(msg: &str) {
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("log.txt")) {
-        let _ = writeln!(f, "{}", msg);
-    }
-}
-
-#[cfg(windows)]
-fn open_window(url: &str) {
-    use std::os::windows::process::CommandExt;
-    const NO_WINDOW: u32 = 0x0800_0000;
-    let profile = data_dir().join("janela");
-    for b in find_browsers() {
-        let r = std::process::Command::new(&b)
-            .arg(format!("--app={}", url))
-            .arg(format!("--user-data-dir={}", profile.display()))
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check")
-            .arg("--autoplay-policy=no-user-gesture-required")
-            .arg("--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessRespectPreflightResults")
-            .arg("--window-size=520,860")
-            .creation_flags(NO_WINDOW)
-            .spawn();
-        match r {
-            Ok(_) => { log(&format!("janela aberta com {}", b.display())); return; }
-            Err(e) => log(&format!("falhou {}: {}", b.display(), e)),
-        }
-    }
-    // sem Edge/Chrome: abre no navegador padrao
-    log("nenhum Edge/Chrome encontrado, usando navegador padrao");
-    let _ = std::process::Command::new("rundll32.exe")
-        .args(["url.dll,FileProtocolHandler", url])
-        .creation_flags(NO_WINDOW)
-        .spawn();
-}
-
-#[cfg(not(windows))]
-fn open_window(url: &str) {
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-}
-
-/// Registra sdyvoz:// e o inicio junto com o Windows (so para o usuario atual).
 #[cfg(windows)]
 fn register() {
     use std::os::windows::process::CommandExt;
@@ -260,12 +232,42 @@ fn register() {
     reg(&["add", "HKCU\\Software\\Classes\\sdyvoz", "/v", "URL Protocol", "/d", "", "/f"]);
     let cmd = format!("\"{}\" \"%1\"", exe);
     reg(&["add", "HKCU\\Software\\Classes\\sdyvoz\\shell\\open\\command", "/ve", "/d", &cmd, "/f"]);
-    let run = format!("\"{}\" --bg", exe);
-    reg(&["add", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "/v", "SDYVoz", "/d", &run, "/f"]);
 }
 
 #[cfg(not(windows))]
 fn register() {}
+
+/// Abre links de fora (Discord etc.) no navegador padrao.
+#[cfg(windows)]
+fn open_external(url: &str) {
+    use std::os::windows::process::CommandExt;
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return;
+    }
+    let _ = std::process::Command::new("rundll32.exe")
+        .arg("url.dll,FileProtocolHandler")
+        .arg(url)
+        .creation_flags(0x0800_0000)
+        .spawn();
+}
+
+#[cfg(not(windows))]
+fn open_external(_url: &str) {}
+
+#[cfg(windows)]
+fn alert(msg: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+    let w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (m, t) = (w(msg), w("SDY Voz"));
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONWARNING);
+    }
+}
+
+#[cfg(not(windows))]
+fn alert(msg: &str) {
+    eprintln!("{msg}");
+}
 
 // ---------------- hook global de teclado e mouse ----------------
 
@@ -303,49 +305,105 @@ mod hook {
         CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
     }
 
-    pub fn run() {
+    /// Instala no thread da janela (o loop de mensagens da janela atende o hook).
+    pub fn install() {
         unsafe {
             let hmod = GetModuleHandleW(std::ptr::null());
             SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb), hmod, 0);
             SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), hmod, 0);
-            let mut msg: MSG = std::mem::zeroed();
-            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
         }
     }
 }
 
 #[cfg(not(windows))]
 mod hook {
-    pub fn run() {
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(3600));
-        }
-    }
+    pub fn install() {}
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let background = args.iter().any(|a| a == "--bg");
     let link = args.iter().find(|a| a.starts_with("sdyvoz:")).map(|s| s.as_str());
 
-    match TcpListener::bind(("127.0.0.1", PORT)) {
-        Ok(listener) => {
-            register();
-            shared();
-            std::thread::spawn(move || serve(listener));
-            if !background {
-                open_window(&url_from_arg(link));
-            }
-            hook::run();
-        }
+    let listener = match TcpListener::bind(("127.0.0.1", PORT)) {
+        Ok(l) => l,
         Err(_) => {
-            // ja tem um SDY Voz rodando: so abre a janela
-            if !background {
-                open_window(&url_from_arg(link));
-            }
+            // ja esta aberto: passa o link pra janela que existe
+            hand_off(link);
+            return;
         }
-    }
+    };
+    register();
+
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    *shared().proxy.lock().unwrap() = Some(event_loop.create_proxy());
+    std::thread::spawn(move || serve(listener));
+
+    let icon = Icon::from_rgba(include_bytes!("icon.rgba").to_vec(), 64, 64).ok();
+    let window = match WindowBuilder::new()
+        .with_title("SDY Voz")
+        .with_inner_size(LogicalSize::new(480.0, 820.0))
+        .with_min_inner_size(LogicalSize::new(360.0, 480.0))
+        .with_window_icon(icon)
+        .build(&event_loop)
+    {
+        Ok(w) => w,
+        Err(e) => {
+            alert(&format!("Nao consegui abrir a janela: {e}"));
+            return;
+        }
+    };
+
+    let mut ctx = WebContext::new(Some(data_dir().join("webview")));
+    let builder = WebViewBuilder::new_with_web_context(&mut ctx)
+        .with_url(url_from_arg(link))
+        .with_background_color((14, 14, 18, 255))
+        .with_permission_handler(|kind| match kind {
+            PermissionKind::Microphone => PermissionResponse::Allow,
+            _ => PermissionResponse::Default,
+        })
+        .with_navigation_handler(|url| {
+            if url.starts_with(SITE) || url.starts_with("about:") {
+                true
+            } else {
+                open_external(&url);
+                false
+            }
+        })
+        .with_new_window_req_handler(|url, _features| {
+            open_external(&url);
+            wry::NewWindowResponse::Deny
+        });
+    #[cfg(windows)]
+    let builder = {
+        use wry::WebViewBuilderExtWindows;
+        builder.with_additional_browser_args(
+            "--autoplay-policy=no-user-gesture-required --disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessRespectPreflightResults --disable-background-timer-throttling --disable-renderer-backgrounding",
+        )
+    };
+    let webview = match builder.build(&window) {
+        Ok(w) => w,
+        Err(e) => {
+            alert(&format!(
+                "Nao consegui abrir a voz. Instale o \"Microsoft Edge WebView2 Runtime\" (gratis, site da Microsoft) e abra o SDY Voz de novo.\n\nDetalhe: {e}"
+            ));
+            return;
+        }
+    };
+
+    hook::install();
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        match event {
+            Event::UserEvent(UserEvent::Open(url)) => {
+                let _ = webview.load_url(&url);
+                window.set_minimized(false);
+                window.set_focus();
+            }
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                *control_flow = ControlFlow::Exit;
+            }
+            _ => {}
+        }
+    });
 }
