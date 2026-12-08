@@ -232,6 +232,8 @@ fn register() {
     reg(&["add", "HKCU\\Software\\Classes\\sdyvoz", "/v", "URL Protocol", "/d", "", "/f"]);
     let cmd = format!("\"{}\" \"%1\"", exe);
     reg(&["add", "HKCU\\Software\\Classes\\sdyvoz\\shell\\open\\command", "/ve", "/d", &cmd, "/f"]);
+    // versoes antigas abriam junto com o Windows: remove isso
+    reg(&["delete", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "/v", "SDYVoz", "/f"]);
 }
 
 #[cfg(not(windows))]
