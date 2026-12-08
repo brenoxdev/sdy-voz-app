@@ -1,8 +1,7 @@
 [package]
 name = "sdy-voz"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
-description = "SDY Voz para PC: tecla do radio em segundo plano e janela da voz"
 
 [[bin]]
 name = "SDYVoz"
@@ -10,16 +9,11 @@ path = "src/main.rs"
 
 [dependencies]
 tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+tao = "0.38"
+wry = "0.58"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = [
-    "Win32_Foundation",
-    "Win32_UI_WindowsAndMessaging",
-    "Win32_UI_Shell",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Registry",
-    "Win32_System_Threading",
-] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader"] }
 
 [profile.release]
 opt-level = "z"
