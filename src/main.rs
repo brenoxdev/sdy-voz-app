@@ -166,36 +166,77 @@ fn url_from_arg(arg: Option<&str>) -> String {
 }
 
 #[cfg(windows)]
-fn open_window(url: &str) {
+fn find_browsers() -> Vec<PathBuf> {
     use std::os::windows::process::CommandExt;
     const NO_WINDOW: u32 = 0x0800_0000;
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    for var in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
-        if let Some(p) = std::env::var_os(var) {
-            candidates.push(PathBuf::from(p).join("Microsoft\\Edge\\Application\\msedge.exe"));
-        }
-    }
-    let profile = data_dir().join("janela");
-    for edge in candidates {
-        if edge.exists() {
-            let ok = std::process::Command::new(&edge)
-                .arg(format!("--app={}", url))
-                .arg(format!("--user-data-dir={}", profile.display()))
-                .arg("--no-first-run")
-                .arg("--no-default-browser-check")
-                .arg("--autoplay-policy=no-user-gesture-required")
-                .arg("--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessRespectPreflightResults")
-                .arg("--window-size=520,860")
-                .creation_flags(NO_WINDOW)
-                .spawn()
-                .is_ok();
-            if ok {
-                return;
+    let mut out: Vec<PathBuf> = Vec::new();
+    let rels = ["Microsoft\\Edge\\Application\\msedge.exe", "Google\\Chrome\\Application\\chrome.exe", "BraveSoftware\\Brave-Browser\\Application\\brave.exe"];
+    for rel in rels {
+        for var in ["ProgramFiles(x86)", "ProgramFiles", "ProgramW6432", "LOCALAPPDATA"] {
+            if let Some(p) = std::env::var_os(var) {
+                let f = PathBuf::from(p).join(rel);
+                if f.exists() && !out.contains(&f) {
+                    out.push(f);
+                }
             }
         }
     }
-    // sem Edge: abre no navegador padrao
-    let _ = std::process::Command::new("explorer.exe").arg(url).creation_flags(NO_WINDOW).spawn();
+    // caminho registrado no Windows (App Paths)
+    for exe in ["msedge.exe", "chrome.exe"] {
+        for root in ["HKLM", "HKCU"] {
+            let key = format!("{}\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{}", root, exe);
+            if let Ok(o) = std::process::Command::new("reg.exe").args(["query", &key, "/ve"]).creation_flags(NO_WINDOW).output() {
+                let txt = String::from_utf8_lossy(&o.stdout);
+                for line in txt.lines() {
+                    if let Some(i) = line.find("REG_SZ") {
+                        let v = line[i + 6..].trim().trim_matches('"');
+                        let f = PathBuf::from(v);
+                        if f.exists() && !out.contains(&f) {
+                            out.push(f);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn log(msg: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("log.txt")) {
+        let _ = writeln!(f, "{}", msg);
+    }
+}
+
+#[cfg(windows)]
+fn open_window(url: &str) {
+    use std::os::windows::process::CommandExt;
+    const NO_WINDOW: u32 = 0x0800_0000;
+    let profile = data_dir().join("janela");
+    for b in find_browsers() {
+        let r = std::process::Command::new(&b)
+            .arg(format!("--app={}", url))
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--autoplay-policy=no-user-gesture-required")
+            .arg("--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessRespectPreflightResults")
+            .arg("--window-size=520,860")
+            .creation_flags(NO_WINDOW)
+            .spawn();
+        match r {
+            Ok(_) => { log(&format!("janela aberta com {}", b.display())); return; }
+            Err(e) => log(&format!("falhou {}: {}", b.display(), e)),
+        }
+    }
+    // sem Edge/Chrome: abre no navegador padrao
+    log("nenhum Edge/Chrome encontrado, usando navegador padrao");
+    let _ = std::process::Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
+        .creation_flags(NO_WINDOW)
+        .spawn();
 }
 
 #[cfg(not(windows))]
