@@ -3,7 +3,7 @@
 //! Janela propria e leve (WebView2 do Windows, o mesmo motor que ja vem no sistema),
 //! sem abrir navegador. A voz continua rodando com a janela minimizada.
 //!
-//! - Escuta a tecla do radio em qualquer janela (inclusive com o Minecraft na frente)
+//! - Observa a tecla do radio (Raw Input, sem hook global) em qualquer janela (inclusive com o Minecraft na frente)
 //!   e avisa a pagina da voz por um WebSocket local (127.0.0.1:47823).
 //! - So o site oficial (https://sdy-voz.shardweb.app) pode conectar, e ele so recebe
 //!   a tecla escolhida para o radio. Nenhuma outra tecla sai do programa.
@@ -79,7 +79,7 @@ fn broadcast(msg: String) {
     }
 }
 
-/// Chamado pelo hook para cada tecla/botao. Nunca bloqueia a tecla para o jogo.
+/// Chamado para cada tecla/botao. Nunca bloqueia a tecla para o jogo.
 #[allow(dead_code)]
 fn on_input(vk: u32, down: bool) {
     let s = shared();
@@ -218,22 +218,41 @@ fn url_from_arg(arg: Option<&str>) -> String {
 // ---------------- Windows: registro, links e avisos ----------------
 
 #[cfg(windows)]
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Registra o link sdyvoz:// so para o usuario atual (HKCU), pela API do Windows.
+#[cfg(windows)]
 fn register() {
-    use std::os::windows::process::CommandExt;
-    const NO_WINDOW: u32 = 0x0800_0000;
+    use windows_sys::Win32::System::Registry::{RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
     let exe = match std::env::current_exe() {
         Ok(p) => p.display().to_string(),
         Err(_) => return,
     };
-    let reg = |args: &[&str]| {
-        let _ = std::process::Command::new("reg.exe").args(args).creation_flags(NO_WINDOW).status();
+    let set = |key: &str, name: Option<&str>, val: &str| {
+        let k = wide(key);
+        let n = name.map(wide);
+        let v = wide(val);
+        unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                k.as_ptr(),
+                n.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()),
+                REG_SZ,
+                v.as_ptr() as *const _,
+                (v.len() * 2) as u32,
+            );
+        }
     };
-    reg(&["add", "HKCU\\Software\\Classes\\sdyvoz", "/ve", "/d", "URL:SDY Voz", "/f"]);
-    reg(&["add", "HKCU\\Software\\Classes\\sdyvoz", "/v", "URL Protocol", "/d", "", "/f"]);
-    let cmd = format!("\"{}\" \"%1\"", exe);
-    reg(&["add", "HKCU\\Software\\Classes\\sdyvoz\\shell\\open\\command", "/ve", "/d", &cmd, "/f"]);
+    set("Software\\Classes\\sdyvoz", None, "URL:SDY Voz");
+    set("Software\\Classes\\sdyvoz", Some("URL Protocol"), "");
+    set("Software\\Classes\\sdyvoz\\shell\\open\\command", None, &format!("\"{}\" \"%1\"", exe));
     // versoes antigas abriam junto com o Windows: remove isso
-    reg(&["delete", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "/v", "SDYVoz", "/f"]);
+    let (k, n) = (wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run"), wide("SDYVoz"));
+    unsafe {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr());
+    }
 }
 
 #[cfg(not(windows))]
@@ -242,15 +261,14 @@ fn register() {}
 /// Abre links de fora (Discord etc.) no navegador padrao.
 #[cfg(windows)]
 fn open_external(url: &str) {
-    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return;
     }
-    let _ = std::process::Command::new("rundll32.exe")
-        .arg("url.dll,FileProtocolHandler")
-        .arg(url)
-        .creation_flags(0x0800_0000)
-        .spawn();
+    let (op, u) = (wide("open"), wide(url));
+    unsafe {
+        ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), u.as_ptr(), std::ptr::null(), std::ptr::null(), 1);
+    }
 }
 
 #[cfg(not(windows))]
@@ -259,8 +277,7 @@ fn open_external(_url: &str) {}
 #[cfg(windows)]
 fn alert(msg: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
-    let w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    let (m, t) = (w(msg), w("SDY Voz"));
+    let (m, t) = (wide(msg), wide("SDY Voz"));
     unsafe {
         MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONWARNING);
     }
@@ -271,49 +288,120 @@ fn alert(msg: &str) {
     eprintln!("{msg}");
 }
 
-// ---------------- hook global de teclado e mouse ----------------
+// ---------------- tecla do radio (Raw Input) ----------------
+//
+// Usa o Raw Input do Windows (o mesmo que jogos usam para ler teclado e mouse),
+// numa janela invisivel so de mensagens. Nao instala hook global, so observa,
+// nunca bloqueia nem altera tecla nenhuma.
 
 #[cfg(windows)]
 mod hook {
-    use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Input::{
+        GetRawInputData, RegisterRawInputDevices, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-    unsafe extern "system" fn kb(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        if code >= 0 {
-            let k = &*(lparam as *const KBDLLHOOKSTRUCT);
-            match wparam as u32 {
-                WM_KEYDOWN | WM_SYSKEYDOWN => super::on_input(k.vkCode, true),
-                WM_KEYUP | WM_SYSKEYUP => super::on_input(k.vkCode, false),
-                _ => {}
-            }
+    const RI_KEY_BREAK: u16 = 1;
+    const RI_KEY_E0: u16 = 2;
+
+    fn key(vk: u16, make: u16, flags: u16) {
+        let down = flags & RI_KEY_BREAK == 0;
+        let e0 = flags & RI_KEY_E0 != 0;
+        // o Raw Input manda Shift/Ctrl/Alt genericos; o app sempre usou esquerdo/direito
+        let especifica = match vk {
+            0x10 => if make == 0x36 { 0xA1 } else { 0xA0 },
+            0x11 => if e0 { 0xA3 } else { 0xA2 },
+            0x12 => if e0 { 0xA5 } else { 0xA4 },
+            v => v,
+        } as u32;
+        super::on_input(especifica, down);
+        if especifica != vk as u32 {
+            super::on_input(vk as u32, down);
         }
-        CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
     }
 
-    unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        if code >= 0 {
-            let m = &*(lparam as *const MSLLHOOKSTRUCT);
-            let x = (m.mouseData >> 16) & 0xffff;
-            let xb = if x == 1 { 1005 } else { 1006 };
-            match wparam as u32 {
-                WM_XBUTTONDOWN => super::on_input(xb, true),
-                WM_XBUTTONUP => super::on_input(xb, false),
-                WM_MBUTTONDOWN => super::on_input(1004, true),
-                WM_MBUTTONUP => super::on_input(1004, false),
-                _ => {}
+    fn mouse(botoes: u16) {
+        for (bit, vk, down) in [
+            (0x0010u16, 1004u32, true),
+            (0x0020, 1004, false),
+            (0x0040, 1005, true),
+            (0x0080, 1005, false),
+            (0x0100, 1006, true),
+            (0x0200, 1006, false),
+        ] {
+            if botoes & bit != 0 {
+                super::on_input(vk, down);
             }
         }
-        CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
     }
 
-    /// Instala no thread da janela (o loop de mensagens da janela atende o hook).
+    unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if msg == WM_INPUT {
+            let mut ri: RAWINPUT = std::mem::zeroed();
+            let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+            let n = GetRawInputData(
+                lparam as _,
+                RID_INPUT,
+                &mut ri as *mut RAWINPUT as *mut _,
+                &mut size,
+                std::mem::size_of::<RAWINPUTHEADER>() as u32,
+            );
+            if n != u32::MAX && n > 0 {
+                match ri.header.dwType {
+                    1 => {
+                        let k = ri.data.keyboard;
+                        if k.VKey != 0 && k.VKey != 0xFF {
+                            key(k.VKey, k.MakeCode, k.Flags);
+                        }
+                    }
+                    0 => mouse((ri.data.mouse.Anonymous.ulButtons & 0xFFFF) as u16),
+                    _ => {}
+                }
+            }
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    /// Janela invisivel em outro thread, so para receber o teclado e o mouse.
     pub fn install() {
-        unsafe {
+        std::thread::spawn(|| unsafe {
             let hmod = GetModuleHandleW(std::ptr::null());
-            SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb), hmod, 0);
-            SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), hmod, 0);
-        }
+            let nome: Vec<u16> = "SDYVozTecla\0".encode_utf16().collect();
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(proc_);
+            wc.hInstance = hmod;
+            wc.lpszClassName = nome.as_ptr();
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                0,
+                nome.as_ptr(),
+                nome.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                std::ptr::null_mut(),
+                hmod,
+                std::ptr::null(),
+            );
+            if hwnd.is_null() {
+                return;
+            }
+            let devs = [
+                RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd },
+                RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd },
+            ];
+            RegisterRawInputDevices(devs.as_ptr(), 2, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        });
     }
 }
 
