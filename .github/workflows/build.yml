@@ -1,6 +1,9 @@
 name: build
 on:
   push:
+    paths-ignore:
+      - 'android-app/**'
+      - '.github/workflows/android.yml'
   workflow_dispatch:
 permissions:
   contents: write
