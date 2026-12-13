@@ -1,0 +1,21 @@
+[package]
+name = "sdy-voz-android"
+version = "0.1.0"
+edition = "2021"
+description = "SDY Voz para Android: voz por proximidade do Tropa do SDY"
+
+[lib]
+name = "sdy_voz_android_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
