@@ -21,12 +21,12 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - uses: android-actions/setup-android@v3
-
-      - name: NDK
+      - name: SDK e NDK (ja vem na maquina do GitHub)
         run: |
-          sdkmanager --install "ndk;27.2.12479018" > /dev/null
-          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> $GITHUB_ENV
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> $GITHUB_ENV
+          ls "$ANDROID_NDK_LATEST_HOME" | head -5
+          ls "$ANDROID_HOME/build-tools" | tail -3
 
       - uses: dtolnay/rust-toolchain@stable
         with:
