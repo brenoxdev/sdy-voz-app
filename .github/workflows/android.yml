@@ -1,0 +1,85 @@
+name: android
+on:
+  push:
+    paths:
+      - 'android-app/**'
+      - '.github/workflows/android.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android-app
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: NDK
+        run: |
+          sdkmanager --install "ndk;27.2.12479018" > /dev/null
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> $GITHUB_ENV
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: android-app
+
+      - name: Tauri CLI
+        run: npm install -g @tauri-apps/cli@^2
+
+      - name: Versao
+        run: |
+          sed -i 's/"version": "0.1.0"/"version": "0.1.${{ github.run_number }}"/' tauri.conf.json
+          grep '"version"' tauri.conf.json
+
+      - name: Gerar projeto Android
+        run: |
+          tauri android init --ci
+          tauri icon icon-src/icon.png
+          python3 android-overrides/patch.py
+
+      - name: Build
+        run: tauri android build --apk --target aarch64 --target armv7 --ci
+
+      - name: Assinar
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+        run: |
+          APK=$(find gen/android/app/build/outputs/apk -name '*release*.apk' | head -1)
+          echo "APK gerado: $APK"
+          KS=$RUNNER_TEMP/sdyvoz.jks
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$KS"; PASS="$KEYSTORE_PASS"
+          else
+            echo "::warning::Sem a chave fixa (secret ANDROID_KEYSTORE_B64): assinando com chave temporaria. Para atualizar vai ser preciso desinstalar a versao anterior."
+            PASS=temporaria123
+            keytool -genkeypair -keystore "$KS" -alias sdyvoz -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$PASS" -keypass "$PASS" -dname "CN=SDY Voz"
+          fi
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          "$BT/zipalign" -p -f 4 "$APK" alinhado.apk
+          "$BT/apksigner" sign --ks "$KS" --ks-key-alias sdyvoz --ks-pass "pass:$PASS" --key-pass "pass:$PASS" --out SDYVoz.apk alinhado.apk
+          "$BT/apksigner" verify SDYVoz.apk
+          ls -l SDYVoz.apk
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android
+          name: SDY Voz Android
+          body: "App de voz do Tropa do SDY para Android. Build ${{ github.run_number }}. Baixe o SDYVoz.apk e instale."
+          files: android-app/SDYVoz.apk
+          make_latest: false
+          overwrite_files: true
