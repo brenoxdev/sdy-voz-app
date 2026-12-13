@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/mobile-schema.json",
+  "identifier": "default",
+  "description": "Permissoes basicas da janela principal",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}
