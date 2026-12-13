@@ -1,6 +1,8 @@
 [package]
 name = "sdy-voz"
-version = "1.1.1"
+version = "1.2.0"
+description = "SDY Voz: voz por proximidade do servidor Tropa do SDY"
+authors = ["Brenox"]
 edition = "2021"
 
 [[bin]]
@@ -12,8 +14,11 @@ tungstenite = { version = "0.24", default-features = false, features = ["handsha
 tao = "0.38"
 wry = "0.58"
 
+[build-dependencies]
+winresource = "0.1"
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_UI_Input", "Win32_System_Registry", "Win32_UI_Shell", "Win32_Graphics_Gdi"] }
 
 [profile.release]
 opt-level = "z"
